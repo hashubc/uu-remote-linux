@@ -1283,7 +1283,7 @@ impl WebRtcSession {
                 let channel_actions = peer_actions.clone();
                 // Bridge sink plus the text that arrived before it existed. One mutex for both, so
                 // publishing the sink and handing the held text over cannot be split by a newer copy.
-                let clipboard_input = Arc::new(std::sync::Mutex::new((None::<tokio::sync::watch::Sender<Option<String>>>, None::<String>)));
+                let clipboard_input: Arc<std::sync::Mutex<crate::clipboard::SinkState>> = Arc::new(std::sync::Mutex::new((None, None)));
                 let clipboard_assembly = Arc::new(std::sync::Mutex::new(crate::clipboard_protocol::Assembly::default()));
                 // Case-10 RPC text and the field-17 ClipboardChange stream each need their own
                 // reassembly window; one shared buffer would splice fragments across the two.
@@ -1715,9 +1715,12 @@ impl WebRtcSession {
                                       state.0 = Some(bridge.incoming);
                                       (state.0.clone(), state.1.take())
                                   };
-                                  if let (Some(sink), Some(text)) = (sink, held) {
-                                      log::info!("Held clipboard text applied: bytes={}",text.len());
-                                      sink.send_replace(Some(text));
+                                  if let (Some(sink), Some(item)) = (sink, held) {
+                                      match &item {
+                                          crate::clipboard_rich::ClipboardItem::Text(t) => log::info!("Held clipboard text applied: bytes={}", t.len()),
+                                          crate::clipboard_rich::ClipboardItem::ImagePng(b) => log::info!("Held clipboard image applied: bytes={}", b.len()),
+                                      }
+                                      sink.send_replace(Some(item));
                                   }
                                   if let Some(bridge) = &mac_portal_bridge {
                                       bridge.send_replace(match screen.portal.clone() {
@@ -1736,38 +1739,58 @@ impl WebRtcSession {
                                           _ = async { let _ = active.wait_for(|active| !*active).await; } => break,
                                           changed = updates.changed() => {
                                               if changed.is_err() { break; }
-                                              let text = updates.borrow_and_update().clone();
-                                              // Reading an empty clipboard publishes Some(""); a zero-length offer means
-                                              // nothing to the viewer, so skip it rather than send one per connection.
-                                              let Some(text) = text.filter(|t| !t.is_empty()) else { continue; };
-                                              // Live-tested only against mobile viewers, which apply the case-10
-                                              // ClipboardChange form and ignore the rich format list. Desktop
-                                              // viewers take the rich offer below; sending both would write their
-                                              // clipboard twice, and the chunks below need a receiver that can
-                                              // reassemble one ClipboardChange split over several RPCs.
-                                              if clipboard_mobile {
-                                                let parts = crate::clipboard_protocol::chunks(&text).unwrap_or_default();
-                                                let mut delivered = true;
-                                                for (index,part) in parts.iter().enumerate() {
-                                                    let payload = crate::clipboard_protocol::text_chunk_request(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),part,index+1<parts.len());
-                                                    let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                                    let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,21,&payload);
-                                                    if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),clipboard_channel.send(&bytes::Bytes::from(message))).await,Ok(Ok(_))) { delivered=false; break; }
-                                                }
-                                                if !delivered { log::warn!("Native clipboard RPC send failed"); break; }
-                                              }
-                                              {
-                                                  let request_id=clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-                                                  let payload = match rich_outgoing.lock().unwrap().offer(request_id,text.clone()) {
-                                                      Ok(payload)=>payload,Err(reason)=>{log::warn!("Clipboard offer rejected: {}",reason);continue;}
-                                                  };
-                                                  let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                                  let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,21,&payload);
-                                                  if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),clipboard_channel.send(&bytes::Bytes::from(message))).await,Ok(Ok(_))) {
-                                                      log::warn!("Native clipboard RPC send failed"); break;
+                                              let item = updates.borrow_and_update().clone();
+                                              let Some(item) = item else { continue; };
+                                              match item {
+                                                  crate::clipboard_rich::ClipboardItem::Text(text) => {
+                                                      // Reading an empty clipboard publishes Some(""); a zero-length offer means
+                                                      // nothing to the viewer, so skip it rather than send one per connection.
+                                                      if text.is_empty() { continue; }
+                                                      // Live-tested only against mobile viewers, which apply the case-10
+                                                      // ClipboardChange form and ignore the rich format list. Desktop
+                                                      // viewers take the rich offer below; sending both would write their
+                                                      // clipboard twice, and the chunks below need a receiver that can
+                                                      // reassemble one ClipboardChange split over several RPCs.
+                                                      if clipboard_mobile {
+                                                        let parts = crate::clipboard_protocol::chunks(&text).unwrap_or_default();
+                                                        let mut delivered = true;
+                                                        for (index,part) in parts.iter().enumerate() {
+                                                            let payload = crate::clipboard_protocol::text_chunk_request(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),part,index+1<parts.len());
+                                                            let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                            let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,21,&payload);
+                                                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),clipboard_channel.send(&bytes::Bytes::from(message))).await,Ok(Ok(_))) { delivered=false; break; }
+                                                        }
+                                                        if !delivered { log::warn!("Native clipboard RPC send failed"); break; }
+                                                      }
+                                                      {
+                                                          let request_id=clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                                                          let payload = match rich_outgoing.lock().unwrap().offer(request_id,text.clone()) {
+                                                              Ok(payload)=>payload,Err(reason)=>{log::warn!("Clipboard offer rejected: {}",reason);continue;}
+                                                          };
+                                                          let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                          let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,21,&payload);
+                                                          if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2),clipboard_channel.send(&bytes::Bytes::from(message))).await,Ok(Ok(_))) {
+                                                              log::warn!("Native clipboard RPC send failed"); break;
+                                                          }
+                                                      }
+                                                      log::info!("Native clipboard text format offered: bytes={}",text.len());
+                                                  }
+                                                  crate::clipboard_rich::ClipboardItem::ImagePng(png) => {
+                                                      if png.is_empty() { continue; }
+                                                      let bytes_len = png.len();
+                                                      let request_id = clipboard_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                                      let payload = match rich_outgoing.lock().unwrap().offer_image(request_id, png) {
+                                                          Ok(payload) => payload,
+                                                          Err(reason) => { log::warn!("Clipboard image offer rejected: {}", reason); continue; }
+                                                      };
+                                                      let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                      let message = crate::initialization::envelope(clipboard_sequence.fetch_add(1, std::sync::atomic::Ordering::Relaxed), timestamp, 21, &payload);
+                                                      if !matches!(tokio::time::timeout(std::time::Duration::from_secs(2), clipboard_channel.send(&bytes::Bytes::from(message))).await, Ok(Ok(_))) {
+                                                          log::warn!("Native clipboard image RPC send failed"); break;
+                                                      }
+                                                      log::info!("Native clipboard image format offered: bytes={bytes_len}");
                                                   }
                                               }
-                                              log::info!("Native clipboard text format offered: bytes={}",text.len());
                                           }
                                       }
                                   }
@@ -2251,9 +2274,9 @@ impl WebRtcSession {
                                             // Structure only (field numbers, status/id varints, lengths), never bytes.
                                             log::info!("Clipboard 22 RPC shape: {}",crate::clipboard_rich::shape(payload));
                                         }
-                                        let update=rich_incoming.lock().unwrap().response(payload);
+                                        let update=rich_incoming.lock().unwrap().response_item(payload);
                                         match update {
-                                            Ok(Some(text))=>crate::clipboard::deliver_or_hold(&clipboard_sink,text),
+                                            Ok(Some(item))=>crate::clipboard::deliver_or_hold(&clipboard_sink,item),
                                             Err(reason)=>log::warn!("Clipboard desktop response rejected: {}",reason),
                                             _=>{},
                                         }
@@ -2279,10 +2302,13 @@ impl WebRtcSession {
                                             let mut next=||out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
                                             rich_incoming.lock().unwrap().request(payload,&mut next)
                                         };
+                                        let mut rich_handled = false;
                                         match rich_result {
                                             Ok(result)=>{
-                                                if let Some(text)=result.text {crate::clipboard::deliver_or_hold(&clipboard_sink,text);}
+                                                if let Some(text)=result.text {rich_handled=true;crate::clipboard::deliver_or_hold(&clipboard_sink,crate::clipboard_rich::ClipboardItem::Text(text));}
+                                                if let Some(png)=result.image {rich_handled=true;crate::clipboard::deliver_or_hold(&clipboard_sink,crate::clipboard_rich::ClipboardItem::ImagePng(png));}
                                                 let count=result.messages.len();
+                                                if count>0{rich_handled=true;}
                                                 for (kind,payload) in result.messages {
                                                     let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                                                     let message=crate::initialization::envelope(out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,kind,&payload);
@@ -2292,22 +2318,24 @@ impl WebRtcSession {
                                             }
                                             Err(reason)=>log::warn!("Clipboard desktop request rejected: {}",reason),
                                         }
-                                        let received={ let mut assembly=clipboard_rpc_assembly.lock().unwrap(); crate::clipboard_protocol::read_text_request(&mut assembly,payload) };
-                                        match received {
-                                            Ok(Some((header,text))) => {
-                                                crate::clipboard::deliver_or_hold(&clipboard_sink,text);
-                                                let payload=crate::clipboard_protocol::text_response(&header);
-                                                let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-                                                let message=crate::initialization::envelope(out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,22,&payload);
-                                                let _=reply_chan.send(&bytes::Bytes::from(message)).await;
+                                        if !rich_handled {
+                                            let received={ let mut assembly=clipboard_rpc_assembly.lock().unwrap(); crate::clipboard_protocol::read_text_request(&mut assembly,payload) };
+                                            match received {
+                                                Ok(Some((header,text))) => {
+                                                    crate::clipboard::deliver_or_hold(&clipboard_sink,crate::clipboard_rich::ClipboardItem::Text(text));
+                                                    let payload=crate::clipboard_protocol::text_response(&header);
+                                                    let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                                                    let message=crate::initialization::envelope(out_sequence.fetch_add(1,std::sync::atomic::Ordering::Relaxed),timestamp,22,&payload);
+                                                    let _=reply_chan.send(&bytes::Bytes::from(message)).await;
+                                                }
+                                                Ok(None)=> {if let Ok(nested)=crate::protocol::decode_wire(payload){log::info!("Clipboard RPC request schema: fields={:?}",nested.iter().map(|f|f.number).collect::<Vec<_>>());}},
+                                                Err(reason)=>log::warn!("Clipboard RPC rejected: {}",reason),
                                             }
-                                            Ok(None)=> {if let Ok(nested)=crate::protocol::decode_wire(payload){log::info!("Clipboard RPC request schema: fields={:?}",nested.iter().map(|f|f.number).collect::<Vec<_>>());}},
-                                            Err(reason)=>log::warn!("Clipboard RPC rejected: {}",reason),
                                         }
                                     }
                                     if let (17, WireValue::Bytes(payload)) = (field.number, &field.value) {
                                         match clipboard_assembly.lock().unwrap().accept(payload) {
-                                            Ok(Some(text)) => crate::clipboard::deliver_or_hold(&clipboard_sink,text),
+                                            Ok(Some(text)) => crate::clipboard::deliver_or_hold(&clipboard_sink,crate::clipboard_rich::ClipboardItem::Text(text)),
                                             Ok(None) => {},
                                             Err(reason) => log::warn!("Native clipboard message rejected: {}",reason),
                                         }
